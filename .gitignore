@@ -1,0 +1,4 @@
+out/
+*.iso
+_work/
+__pycache__/
