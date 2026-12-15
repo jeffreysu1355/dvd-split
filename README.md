@@ -6,6 +6,8 @@ Each new disc gets its own menu with "Play All" and the chapters on that disc.
 - Reads an `.iso` directly (or a `VIDEO_TS` folder)
 - Cuts between chapters; if no split fits, cuts inside a chapter at a clean video boundary
 - Copies video, audio and subtitles untouched (no quality loss)
+- Keeps subtitle colours and audio/subtitle language labels
+- Adds Audio and Subtitles menus (when the disc has more than one track); the choice stays in effect while playing, going back to the menu and picking chapters
 - Outputs `discN` folders, optional burnable `discN.iso`, and menu preview images
 
 Works only on unencrypted discs (home videos, camcorder discs, discs you authored).
@@ -20,6 +22,7 @@ hdiutil burn out/disc1.iso                  # macOS
 ```
 
 Other modes: `data` (split a folder of files), `shrink` (re-compress onto one disc).
+Add `--menu-min 8` to list only chapters 8+ minutes long on the menus (all chapters stay on the disc).
 Add `--dry-run` to see the plan first. `python3 dvd_split.py --help` for all options.
 
 ## Windows: `DVD-Split-Windows.zip`

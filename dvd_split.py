@@ -22,7 +22,7 @@ Point it at the DVD: an .iso file, a copied VIDEO_TS folder, or the disc drive.
         --title "Our Wedding"        heading shown on each menu
         --chapter-names names.txt    one name per line, in original chapter order
         --menu-bg original|plain|picture.jpg
-        --parts 3                    force the number of discs
+        --menu-min 8 (menu lists only chapters 8+ min)  --parts 3                    force the number of discs
         --iso                        also make disc1.iso, disc2.iso ready to burn
 
   DATA disc (files, photos, backups...)  -- needs a folder; mount an .iso first
@@ -417,6 +417,38 @@ def merge_overlapping(raw, n_titles=1):
     return chapters
 
 
+def read_stream_info(dvd: DvdSource, vts: int):
+    """Subtitle colour palette and audio/subtitle language labels of the main title.
+    DVD subtitles store only colour *numbers*; the actual colours live in a 16-entry
+    palette in the IFO file. Without copying it, subtitles can come out in the wrong
+    colours (e.g. black instead of white)."""
+    name = f"VTS_{vts:02d}_0.IFO" if dvd.has(f"VTS_{vts:02d}_0.IFO") else f"VTS_{vts:02d}_0.BUP"
+    d = dvd.read(name)
+    u16 = lambda o: struct.unpack_from(">H", d, o)[0]
+    u32 = lambda o: struct.unpack_from(">I", d, o)[0]
+
+    def lang(b):
+        code = d[b:b + 2]
+        return code.decode("ascii").lower() if code.isalpha() else None
+
+    # track type ("code extension"): e.g. director's commentary, large subtitles
+    a_kind = {1: "normal", 2: "impaired", 3: "comments1", 4: "comments2"}
+    s_kind = {1: "normal", 2: "large", 3: "children", 5: "normal_cc", 6: "large_cc",
+              7: "children_cc", 9: "forced", 13: "director", 14: "large_director",
+              15: "children_director"}
+    audio = [(lang(0x204 + i * 8 + 2), a_kind.get(d[0x204 + i * 8 + 5]))
+             for i in range(min(8, u16(0x202)))]
+    subs = [(lang(0x256 + i * 6 + 2), s_kind.get(d[0x256 + i * 6 + 5]))
+            for i in range(min(32, u16(0x254)))]
+    # palette of the program chain that the first title starts with
+    ptt, pgci = u32(0xC8) * SECTOR, u32(0xCC) * SECTOR
+    pgcn = u16(ptt + u32(ptt + 8)) if u16(ptt) else 1
+    base = pgci + u32(pgci + 8 + (pgcn - 1) * 8 + 4)
+    pal = d[base + 0xA4:base + 0xA4 + 64]
+    palette = [pal[i * 4 + 1:i * 4 + 4].hex() for i in range(16)] if any(pal) else None
+    return {"palette": palette, "audio": audio, "subs": subs}
+
+
 def is_nav_pack(sector: bytes) -> bool:
     """Every DVD video unit (~0.5 s of video) starts with a navigation pack: an MPEG
     pack header immediately followed by a system header. Cutting right before one is
@@ -588,9 +620,72 @@ def grab_menu_background(dvd: DvdSource, vts: int, work: Path):
     return None
 
 
-def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Path):
-    """Draw menu page(s) for one disc. items_in: [(label, local_chapter_number)].
-    Returns [{"bg", "hl", "sel", "buttons": [(name, (x0,y0,x1,y1), command)]}]."""
+LANG_NAMES = {
+    "en": "English", "es": "Spanish", "fr": "French", "de": "German", "it": "Italian",
+    "pt": "Portuguese", "nl": "Dutch", "sv": "Swedish", "no": "Norwegian", "da": "Danish",
+    "fi": "Finnish", "pl": "Polish", "ru": "Russian", "uk": "Ukrainian", "cs": "Czech",
+    "hu": "Hungarian", "el": "Greek", "tr": "Turkish", "he": "Hebrew", "ar": "Arabic",
+    "hi": "Hindi", "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "th": "Thai",
+    "vi": "Vietnamese", "id": "Indonesian", "tl": "Tagalog", "ro": "Romanian",
+}
+TYPE_NAMES = {"impaired": "Described", "comments1": "Commentary", "comments2": "Commentary 2",
+              "large": "Large", "children": "Children", "normal_cc": "CC", "large_cc": "Large CC",
+              "children_cc": "Children CC", "forced": "Forced", "director": "Commentary",
+              "large_director": "Commentary, Large", "children_director": "Commentary, Children"}
+
+
+def track_names(streams, word):
+    """[('en', 'comments1'), (None, None)] -> ['English (Commentary)', 'Audio 2']"""
+    names = []
+    for i, (code, kind) in enumerate(streams):
+        name = LANG_NAMES.get(code, code.upper() if code else f"{word} {i + 1}")
+        if kind in TYPE_NAMES:
+            name += f" ({TYPE_NAMES[kind]})"
+        names.append(name)
+    for i, n in enumerate(names):               # make duplicates distinguishable
+        if names.count(n) > 1:
+            names[i] = f"{n} - track {i + 1}"
+    return names
+
+
+def track_menus(info, first_extra_menu):
+    """Audio / Subtitles pickers. The buttons set the player's own audio and subtitle
+    settings, which the player keeps while playing, when you go back to the menu and
+    when you pick another chapter (until you change them here or with the remote)."""
+    top, extra = [], []
+    if not info:
+        return top, extra
+    menu_no = first_extra_menu
+    if len(info["audio"]) > 1:
+        names = track_names(info["audio"], "Audio")
+        items = [(n, f"audio = {i}; jump menu 1;") for i, n in enumerate(names)]
+        pre = "button = 1024; " + " ".join(
+            f"if (audio eq {i}) button = {(i + 1) * 1024};" for i in range(len(names)))
+        extra.append({"title": "Audio", "items": items, "pre": pre})
+        top.append(("Audio", f"jump menu {menu_no};"))
+        menu_no += 1
+    if info["subs"]:
+        names = track_names(info["subs"], "Subtitles")
+        items = [("Off", "subtitle = 0; jump menu 1;")]
+        items += [(n, f"subtitle = {64 + i}; jump menu 1;") for i, n in enumerate(names)]
+        pre = "button = 1024; " + " ".join(
+            f"if (subtitle eq {64 + i}) button = {(i + 2) * 1024};" for i in range(len(names)))
+        extra.append({"title": "Subtitles", "items": items, "pre": pre})
+        top.append(("Subtitles", f"jump menu {menu_no};"))
+    return top, extra
+
+
+def chapter_page_count(n_items):
+    return max(1, math.ceil(n_items / 14))
+
+
+def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Path,
+                    top_extra=(), extra_pages=()):
+    """Draw the menu page(s) for one disc.
+    items_in:    [(label, local_chapter_number)] chapter buttons
+    top_extra:   [(label, command)] extra buttons on the "Play All" row (Audio, Subtitles)
+    extra_pages: [{"title", "items": [(label, command)], "pre"}] picker pages
+    Returns [{"bg", "hl", "sel", "buttons": [(name, (x0,y0,x1,y1), command)], "pre"?}]."""
     from PIL import Image, ImageDraw
 
     H = props["height"]
@@ -605,51 +700,34 @@ def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Pa
 
     rows_per_col = 7
     per_page = rows_per_col * 2
-    chunks = [items_in[i:i + per_page] for i in range(0, len(items_in), per_page)]
+    chunks = [items_in[i:i + per_page] for i in range(0, len(items_in), per_page)] or [[]]
     n_pages = len(chunks)
     margin_x, top = int(DW * 0.10), int(H * 0.09)
     line_h = int(H * 0.068)
+    marker = int(H * 0.03)
+    th = int(H * 0.046)
 
-    pages = []
-    for pi, chunk in enumerate(chunks):
-        cols = 1 if len(chunk) <= rows_per_col else 2
-        col_w = (DW - 2 * margin_x) // cols
+    def start_page(n_rows, title, subtitle):
         img = bg.copy().convert("RGBA")
         # dark see-through panel so the old menu reads as a backdrop, not as buttons
-        rows = min(rows_per_col, len(chunk)) + (2 if n_pages > 1 else 1)
-        panel_bottom = min(H - int(H * 0.06), top + int(H * 0.17) + int(line_h * (rows + 0.6)))
+        panel_bottom = min(H - int(H * 0.06), top + int(H * 0.17) + int(line_h * (n_rows + 0.6)))
         shade = Image.new("RGBA", img.size, (0, 0, 0, 0))
         ImageDraw.Draw(shade).rounded_rectangle(
             (margin_x - 24, top - 18, DW - margin_x + 24, panel_bottom), radius=16,
             fill=(8, 10, 20, 185))
         img = Image.alpha_composite(img, shade).convert("RGB")
         dr = ImageDraw.Draw(img)
-        dr.text((margin_x, top), heading or "Chapters", font=title_font, fill=(255, 255, 255))
-        sub = f"Disc {disc_no} of {n_discs}" + (f"   ·   page {pi + 1} of {n_pages}" if n_pages > 1 else "")
-        dr.text((margin_x, top + int(H * 0.095)), sub, font=small_font, fill=(200, 205, 215))
+        dr.text((margin_x, top), title, font=title_font, fill=(255, 255, 255))
+        dr.text((margin_x, top + int(H * 0.095)), subtitle, font=small_font, fill=(200, 205, 215))
+        return img, dr
 
-        items = []
-        y0 = top + int(H * 0.17)
-        items.append(("Play All", (margin_x, y0), "jump title 1 chapter 1;"))
-        y_grid = y0 + int(line_h * 1.25)
-        for i, (label, local) in enumerate(chunk):
-            col, row = divmod(i, rows_per_col)
-            items.append((label, (margin_x + col * col_w, y_grid + row * line_h),
-                          f"jump title 1 chapter {local};"))
-        y_nav = y_grid + rows_per_col * line_h + int(line_h * 0.2)
-        if pi > 0:
-            items.append(("< Previous", (margin_x, y_nav), f"jump menu {pi};"))
-        if pi < n_pages - 1:
-            items.append(("Next >", (margin_x + col_w, y_nav), f"jump menu {pi + 2};"))
-
+    def finish_page(img, dr, items, name, pre=None):
+        """items: [(label, (x, y), command, max_width)] -> draw text, highlight layers."""
         hl = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         sel = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         dh, ds = ImageDraw.Draw(hl), ImageDraw.Draw(sel)
         buttons = []
-        marker = int(H * 0.03)
-        th = int(H * 0.046)
-        for bi, (label, (x, y), cmd) in enumerate(items):
-            maxw = col_w - marker * 2 - 10
+        for bi, (label, (x, y), cmd, maxw) in enumerate(items):
             while dr.textlength(label, font=item_font) > maxw and len(label) > 4:
                 label = label[:-2].rstrip() + "…" if not label.endswith("…") else label[:-2] + "…"
             tx = x + marker + 8
@@ -659,7 +737,7 @@ def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Pa
             x0 = int(x * sx) // 2 * 2
             x1 = min(W - 2, int((tx + tw + 6) * sx) // 2 * 2)
             y0b = (y - 2) // 2 * 2
-            y1b = min(H - 2, (y + th + 10) // 2 * 2)
+            y1b = min(H - 2, (y + th + 6) // 2 * 2)       # stays clear of the next row
             # highlight = arrow + underline, solid shapes only (DVD buttons allow few colours)
             mx, my = int(x * sx), y + th // 2 + 2
             tri = [(mx, my - marker // 2), (mx, my + marker // 2), (mx + int(marker * sx * 0.8), my)]
@@ -669,14 +747,51 @@ def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Pa
             ds.polygon(tri, fill=(255, 255, 255, 255))
             ds.rectangle(ul, fill=(255, 255, 255, 255))
             buttons.append((f"b{bi + 1}", (x0, y0b, x1, y1b), cmd))
-
-        stem = work / f"menu_d{disc_no}_p{pi + 1}"
+        stem = work / f"menu_d{disc_no}_{name}"
         img.resize((W, H), Image.LANCZOS).save(f"{stem}_bg.png")
         hl.save(f"{stem}_hl.png")
         sel.save(f"{stem}_sel.png")
-        pages.append({"bg": Path(f"{stem}_bg.png"), "hl": Path(f"{stem}_hl.png"),
-                      "sel": Path(f"{stem}_sel.png"), "buttons": buttons,
-                      "preview": img})
+        page = {"bg": Path(f"{stem}_bg.png"), "hl": Path(f"{stem}_hl.png"),
+                "sel": Path(f"{stem}_sel.png"), "buttons": buttons, "preview": img}
+        if pre:
+            page["pre"] = pre
+        return page
+
+    pages = []
+    full_w = DW - 2 * margin_x
+    for pi, chunk in enumerate(chunks):
+        cols = 1 if len(chunk) <= rows_per_col else 2
+        col_w = full_w // cols
+        rows = min(rows_per_col, len(chunk)) + (2 if n_pages > 1 else 1)
+        sub = f"Disc {disc_no} of {n_discs}" + (f"   ·   page {pi + 1} of {n_pages}" if n_pages > 1 else "")
+        img, dr = start_page(rows, heading or "Chapters", sub)
+
+        items = []
+        y0 = top + int(H * 0.17)
+        items.append(("Play All", (margin_x, y0), "jump title 1 chapter 1;", full_w * 0.36))
+        for k, (label, cmd) in enumerate(top_extra):     # Audio / Subtitles on the same row
+            items.append((label, (margin_x + int(full_w * (0.40 + 0.30 * k)), y0), cmd, full_w * 0.28))
+        y_grid = y0 + int(line_h * 1.25)
+        for i, (label, local) in enumerate(chunk):
+            col, row = divmod(i, rows_per_col)
+            items.append((label, (margin_x + col * col_w, y_grid + row * line_h),
+                          f"jump title 1 chapter {local};", col_w - marker * 2 - 10))
+        y_nav = y_grid + rows_per_col * line_h + int(line_h * 0.2)
+        if pi > 0:
+            items.append(("< Previous", (margin_x, y_nav), f"jump menu {pi};", col_w))
+        if pi < n_pages - 1:
+            items.append(("Next >", (margin_x + col_w, y_nav), f"jump menu {pi + 2};", col_w))
+        pages.append(finish_page(img, dr, items, f"p{pi + 1}"))
+
+    for ep in extra_pages:
+        opts = ep["items"][:12]                      # DVD menus fit about a dozen rows
+        img, dr = start_page(len(opts) + 1, ep["title"], f"Disc {disc_no} of {n_discs}")
+        y0 = top + int(H * 0.17)
+        items = [(label, (margin_x, y0 + i * line_h), cmd, full_w - marker * 2 - 10)
+                 for i, (label, cmd) in enumerate(opts)]
+        items.append(("< Back", (margin_x, y0 + len(opts) * line_h + int(line_h * 0.3)),
+                      "jump menu 1;", full_w))
+        pages.append(finish_page(img, dr, items, ep["title"].lower(), ep.get("pre")))
     return pages
 
 
@@ -706,7 +821,7 @@ def encode_menu(page, props, work: Path, idx: str):
     return final
 
 
-def author_disc(dest: Path, vob_entries, menus, pages, props, work: Path):
+def author_disc(dest: Path, vob_entries, menus, pages, props, work: Path, info=None):
     """vob_entries: [(file, starts_chapter)]"""
     if dest.exists():
         shutil.rmtree(dest)
@@ -715,10 +830,22 @@ def author_disc(dest: Path, vob_entries, menus, pages, props, work: Path):
     for i, (mpg, page) in enumerate(zip(menus, pages)):
         btn_xml = "\n".join(f'        <button name="{n}">{cmd}</button>' for n, _, cmd in page["buttons"])
         entry = ' entry="root"' if i == 0 else ""
-        menu_pgcs.append(f"      <pgc{entry}>\n{btn_xml}\n"
+        pre = f"        <pre>{page['pre']}</pre>\n" if page.get("pre") else ""
+        menu_pgcs.append(f"      <pgc{entry}>\n{pre}{btn_xml}\n"
                          f'        <vob file="{mpg}" pause="inf" />\n      </pgc>')
     vobs = "\n".join(f'        <vob file="{f}"' + (' chapters="0"' if chap else "") + " />"
                      for f, chap in vob_entries)
+    # keep the original subtitle colours and language labels
+    streams_xml, pal_attr = "", ""
+    if info:
+        for tag, streams in (("audio", info["audio"]), ("subpicture", info["subs"])):
+            for code, kind in streams:
+                streams_xml += (f"      <{tag}" + (f' lang="{code}"' if code else "")
+                                + (f' content="{kind}"' if kind else "") + " />\n")
+        if info["palette"]:
+            pal_file = work / "palette.yuv"
+            pal_file.write_text("\n".join(info["palette"]) + "\n", encoding="ascii")
+            pal_attr = f' palette="{pal_file}"'
     xml = work / f"{dest.name}.xml"
     xml.write_text(
         f'<dvdauthor dest="{dest}">\n'
@@ -728,7 +855,8 @@ def author_disc(dest: Path, vob_entries, menus, pages, props, work: Path):
         + "\n".join(menu_pgcs) +
         f"\n    </menus>\n    <titles>\n"
         f'      <video format="{props["format"]}" aspect="{props["aspect"]}"{wide} />\n'
-        f"      <pgc>\n{vobs}\n        <post>call menu;</post>\n      </pgc>\n"
+        + streams_xml +
+        f"      <pgc{pal_attr}>\n{vobs}\n        <post>call menu;</post>\n      </pgc>\n"
         f"    </titles>\n  </titleset>\n</dvdauthor>\n", encoding="utf-8")
     env = dict(os.environ, VIDEO_FORMAT=props["format"].upper())
     r = subprocess.run(["dvdauthor", "-x", str(xml)], env=env, capture_output=True, text=True)
@@ -756,7 +884,7 @@ def load_names(path):
 
 
 def run_video(src: Path, out: Path, capacity: int, parts: int, dry_run: bool,
-              heading: str, names_file, bg_choice: str, want_iso: bool):
+              heading: str, names_file, bg_choice: str, want_iso: bool, menu_min: float = 0):
     need_tools("ffmpeg", "ffprobe", "dvdauthor", "spumux")
     try:
         from PIL import Image, ImageFilter
@@ -772,6 +900,7 @@ def run_video(src: Path, out: Path, capacity: int, parts: int, dry_run: bool,
     if any(c["angle"] for c in chapters):
         print("WARNING: this disc uses multiple camera angles; only simple discs are supported.")
     names = load_names(names_file)
+    stream_info_ = read_stream_info(dvd, vts)
 
     pieces, groups, n, cut = plan_discs(chapters, reader, capacity, parts)
     total = sum(p["size"] for p in pieces)
@@ -790,6 +919,12 @@ def run_video(src: Path, out: Path, capacity: int, parts: int, dry_run: bool,
         print("No split between chapters fit, so chapter " + ", ".join(map(str, cut)) +
               " is cut at a clean video boundary and continues on the next disc.\n"
               "(The pause between discs falls inside that chapter.)")
+    if menu_min:
+        shown = [c for c in chapters if c["duration"] >= menu_min * 60]
+        print(f"Menu: showing {len(shown)} of {len(chapters)} chapters (those {menu_min:g} min or longer). "
+              "The others still play and can be reached with the remote's skip button.")
+        if not shown:
+            print("  (No chapter is that long, so the menus will only have Play All.)")
     if dry_run:
         return
 
@@ -828,11 +963,16 @@ def run_video(src: Path, out: Path, capacity: int, parts: int, dry_run: bool,
                     label += " (continued)"
                 if b < len(pieces) and pieces[b]["part"] > 1 and g[-1]["num"] == p["num"]:
                     label += f" (to disc {di + 1})"
+                whole = sum(q["duration"] for q in pieces if q["num"] == p["num"])
+                if menu_min and whole < menu_min * 60:
+                    continue      # still on the disc (remote's skip button reaches it), just not on the menu
                 menu_items.append((f"{label}  {short_time(dur)}", local))
-        pages = make_menu_pages(di, n, menu_items, props, bg_img, heading, work)
+        top_extra, extra_pages = track_menus(stream_info_, chapter_page_count(len(menu_items)) + 1)
+        pages = make_menu_pages(di, n, menu_items, props, bg_img, heading, work,
+                                top_extra, extra_pages)
         menus = [encode_menu(pg, props, work, f"d{di}p{pi + 1}") for pi, pg in enumerate(pages)]
         dest = out / f"disc{di}"
-        author_disc(dest, vob_entries, menus, pages, props, work)
+        author_disc(dest, vob_entries, menus, pages, props, work, stream_info_)
         for f, _ in vob_entries:
             f.unlink()
         size = sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())
@@ -932,6 +1072,8 @@ def main():
                     help="video mode: 'original' (from the disc's menu), 'plain', or an image file")
     ap.add_argument("--iso", action="store_true",
                     help="video mode: also make a burnable discN.iso (needs mkisofs/genisoimage/xorriso)")
+    ap.add_argument("--menu-min", type=float, default=0, metavar="MINUTES",
+                    help="video mode: only put chapters at least this many minutes long on the menu")
     ap.add_argument("--dry-run", action="store_true", help="show the plan only")
     a = ap.parse_args()
 
@@ -946,7 +1088,7 @@ def main():
     if a.mode == "data":
         run_data(a.source, a.output, cap, a.dry_run)
     elif a.mode == "video":
-        run_video(a.source, a.output, cap, a.parts, a.dry_run, a.title, a.chapter_names, a.menu_bg, a.iso)
+        run_video(a.source, a.output, cap, a.parts, a.dry_run, a.title, a.chapter_names, a.menu_bg, a.iso, a.menu_min)
     else:
         run_shrink(a.source, a.output, cap, a.dry_run)
 
