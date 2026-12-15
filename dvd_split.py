@@ -23,7 +23,7 @@ Point it at the DVD: an .iso file, a copied VIDEO_TS folder, or the disc drive.
         --title "Our Wedding"        heading shown on each menu
         --chapter-names names.txt    one name per line, in original chapter order
         --menu-bg plain|original|picture.jpg
-        --menu-min 8 (menu lists only chapters 8+ min)  --parts 3                    force the number of discs
+        --menu-min 8 (menu lists chapters 8+ min; the default, 0 = all)  --parts 3                    force the number of discs
         --iso                        also make disc1.iso, disc2.iso ready to burn
 
   DATA disc (files, photos, backups...)  -- needs a folder; mount an .iso first
@@ -448,7 +448,17 @@ def read_stream_info(dvd: DvdSource, vts: int):
     base = pgci + u32(pgci + 8 + (pgcn - 1) * 8 + 4)
     pal = d[base + 0xA4:base + 0xA4 + 64]
     palette = [pal[i * 4 + 1:i * 4 + 4].hex() for i in range(16)] if any(pal) else None
-    return {"palette": palette, "audio": audio, "subs": subs}
+    # audio format details, as recorded on the disc
+    codecs = {0: "Dolby Digital", 2: "MPEG", 3: "MPEG", 4: "PCM", 6: "DTS"}
+    audio_desc = []
+    for i in range(len(audio)):
+        b0, b1 = d[0x204 + i * 8], d[0x204 + i * 8 + 1]
+        ch = (b1 & 7) + 1
+        name = {1: "Mono", 2: "Stereo", 6: "5.1", 7: "6.1", 8: "7.1"}.get(ch)
+        layout = f"{name} ({ch} ch)" if name else f"{ch} ch"
+        codec = codecs.get(b0 >> 5, "")
+        audio_desc.append(" ".join(x for x in (codec, layout) if x))
+    return {"palette": palette, "audio": audio, "subs": subs, "audio_desc": audio_desc}
 
 
 def is_nav_pack(sector: bytes) -> bool:
@@ -629,6 +639,16 @@ LANG_NAMES = {
     "hu": "Hungarian", "el": "Greek", "tr": "Turkish", "he": "Hebrew", "ar": "Arabic",
     "hi": "Hindi", "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "th": "Thai",
     "vi": "Vietnamese", "id": "Indonesian", "tl": "Tagalog", "ro": "Romanian",
+    "bg": "Bulgarian", "hr": "Croatian", "sr": "Serbian", "sk": "Slovak", "sl": "Slovenian",
+    "et": "Estonian", "lv": "Latvian", "lt": "Lithuanian", "is": "Icelandic", "ga": "Irish",
+    "ca": "Catalan", "eu": "Basque", "gl": "Galician", "ms": "Malay", "fa": "Persian",
+    "ur": "Urdu", "bn": "Bengali", "ta": "Tamil", "te": "Telugu", "pa": "Punjabi",
+    "gu": "Gujarati", "mr": "Marathi", "kn": "Kannada", "ml": "Malayalam", "si": "Sinhala",
+    "km": "Khmer", "lo": "Lao", "my": "Burmese", "mn": "Mongolian", "ka": "Georgian",
+    "hy": "Armenian", "az": "Azerbaijani", "kk": "Kazakh", "uz": "Uzbek", "sw": "Swahili",
+    "am": "Amharic", "yo": "Yoruba", "zu": "Zulu", "af": "Afrikaans", "sq": "Albanian",
+    "mk": "Macedonian", "bs": "Bosnian", "be": "Belarusian", "la": "Latin", "cy": "Welsh",
+    "yi": "Yiddish", "haw": "Hawaiian", "mi": "Maori", "sm": "Samoan", "to": "Tongan",
 }
 TYPE_NAMES = {"impaired": "Described", "comments1": "Commentary", "comments2": "Commentary 2",
               "large": "Large", "children": "Children", "normal_cc": "CC", "large_cc": "Large CC",
@@ -636,17 +656,20 @@ TYPE_NAMES = {"impaired": "Described", "comments1": "Commentary", "comments2": "
               "large_director": "Commentary, Large", "children_director": "Commentary, Children"}
 
 
-def track_names(streams, word):
-    """[('en', 'comments1'), (None, None)] -> ['English (Commentary)', 'Audio 2']"""
+def track_names(streams, word, details=None):
+    """Menu labels from what the disc records about each track:
+    [('en', 'comments1')] + ['Dolby Digital 2.0'] -> ['English (Commentary) · Dolby Digital Stereo']"""
     names = []
     for i, (code, kind) in enumerate(streams):
         name = LANG_NAMES.get(code, code.upper() if code else f"{word} {i + 1}")
         if kind in TYPE_NAMES:
             name += f" ({TYPE_NAMES[kind]})"
+        if details and details[i]:
+            name += f" · {details[i]}"
         names.append(name)
-    for i, n in enumerate(names):               # make duplicates distinguishable
+    for i, n in enumerate(names):               # still identical? number them
         if names.count(n) > 1:
-            names[i] = f"{n} - track {i + 1}"
+            names[i] = f"{n} · #{i + 1}"
     return names
 
 
@@ -659,7 +682,7 @@ def track_menus(info, first_extra_menu):
         return top, extra
     menu_no = first_extra_menu
     if len(info["audio"]) > 1:
-        names = track_names(info["audio"], "Audio")
+        names = track_names(info["audio"], "Audio", info.get("audio_desc"))
         items = [(n, f"audio = {i}; jump menu 1;") for i, n in enumerate(names)]
         pre = "button = 1024; " + " ".join(
             f"if (audio eq {i}) button = {(i + 1) * 1024};" for i in range(len(names)))
@@ -941,6 +964,19 @@ def run_video(src: Path, out: Path, capacity: int, parts: int, dry_run: bool,
         print("No split between chapters fit, so chapter " + ", ".join(map(str, cut)) +
               " is cut at a clean video boundary and continues on the next disc.\n"
               "(The pause between discs falls inside that chapter.)")
+    # make sure the drive we're writing to has room: the disc folders, the ISOs if
+    # asked for, plus one disc's worth of temporary chapter files while it works
+    biggest_disc = max(sum(p["size"] for p in pieces[a:b]) for a, b in groups)
+    need = total * (2 if (want_iso or locals().get("want_burn")) else 1) + biggest_disc + 200_000_000
+    probe_dir = out.resolve()
+    while not probe_dir.exists():
+        probe_dir = probe_dir.parent
+    free = shutil.disk_usage(probe_dir).free
+    print(f"Space: needs about {human(need)} where the discs are saved ({out.resolve()}), "
+          f"{human(free)} free")
+    if free < need:
+        sys.exit(f"\nNot enough free space: about {human(need - free)} more is needed on that drive.\n"
+                 "Free up space there, or save the output somewhere else.")
     if menu_min:
         shown = [c for c in chapters if c["duration"] >= menu_min * 60]
         print(f"Menu: showing {len(shown)} of {len(chapters)} chapters (those {menu_min:g} min or longer). "
@@ -1095,8 +1131,9 @@ def main():
                          "disc's own menu), or an image file")
     ap.add_argument("--iso", action="store_true",
                     help="video mode: also make a burnable discN.iso (needs mkisofs/genisoimage/xorriso)")
-    ap.add_argument("--menu-min", type=float, default=0, metavar="MINUTES",
-                    help="video mode: only put chapters at least this many minutes long on the menu")
+    ap.add_argument("--menu-min", type=float, default=8, metavar="MINUTES",
+                    help="video mode: only put chapters at least this many minutes long on the "
+                         "menu (default 8; 0 lists every chapter)")
     ap.add_argument("--dry-run", action="store_true", help="show the plan only")
     a = ap.parse_args()
 
