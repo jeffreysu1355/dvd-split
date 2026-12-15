@@ -11,7 +11,8 @@ Point it at the DVD: an .iso file, a copied VIDEO_TS folder, or the disc drive.
       Reads the chapter list from the disc and shares the chapters out so the
       discs come out about the same size, cutting only between chapters. Every
       disc gets its own menu with "Play All" plus a button for each chapter on
-      that disc; the background is a dimmed still of the original menu.
+      that disc, on a clean background (--menu-bg original uses a dimmed still
+      of the disc's own menu instead).
       Picture, sound and subtitles are copied untouched (no quality loss).
 
       If no split between chapters fits (e.g. one very long chapter), that
@@ -21,7 +22,7 @@ Point it at the DVD: an .iso file, a copied VIDEO_TS folder, or the disc drive.
       Options:
         --title "Our Wedding"        heading shown on each menu
         --chapter-names names.txt    one name per line, in original chapter order
-        --menu-bg original|plain|picture.jpg
+        --menu-bg plain|original|picture.jpg
         --menu-min 8 (menu lists only chapters 8+ min)  --parts 3                    force the number of discs
         --iso                        also make disc1.iso, disc2.iso ready to burn
 
@@ -51,6 +52,7 @@ authored yourself, camcorder discs). They do not remove copy protection.
 
 import argparse
 import json
+import re
 import math
 import os
 import shutil
@@ -692,7 +694,14 @@ def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Pa
     W = 720                                              # stored width of DVD video
     DW = 854 if props["aspect"] == "16:9" else 640       # width as seen on the TV
     sx = W / DW
-    bg = bg_img.resize((DW, H)) if bg_img else Image.new("RGB", (DW, H), (18, 24, 40))
+    plain = bg_img is None
+    if plain:   # clean background: a soft dark-blue gradient
+        bg = Image.linear_gradient("L").resize((DW, H))
+        bg = Image.merge("RGB", [bg.point(lambda v: 14 + v * 10 // 255),
+                                 bg.point(lambda v: 20 + v * 16 // 255),
+                                 bg.point(lambda v: 38 + v * 30 // 255)])
+    else:
+        bg = bg_img.resize((DW, H))
 
     title_font = load_font(int(H * 0.075))
     item_font = load_font(int(H * 0.046))
@@ -709,13 +718,15 @@ def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Pa
 
     def start_page(n_rows, title, subtitle):
         img = bg.copy().convert("RGBA")
-        # dark see-through panel so the old menu reads as a backdrop, not as buttons
+        # over a picture: dark see-through panel so the picture reads as a backdrop
         panel_bottom = min(H - int(H * 0.06), top + int(H * 0.17) + int(line_h * (n_rows + 0.6)))
-        shade = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        ImageDraw.Draw(shade).rounded_rectangle(
-            (margin_x - 24, top - 18, DW - margin_x + 24, panel_bottom), radius=16,
-            fill=(8, 10, 20, 185))
-        img = Image.alpha_composite(img, shade).convert("RGB")
+        if not plain:
+            shade = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            ImageDraw.Draw(shade).rounded_rectangle(
+                (margin_x - 24, top - 18, DW - margin_x + 24, panel_bottom), radius=16,
+                fill=(8, 10, 20, 185))
+            img = Image.alpha_composite(img, shade)
+        img = img.convert("RGB")
         dr = ImageDraw.Draw(img)
         dr.text((margin_x, top), title, font=title_font, fill=(255, 255, 255))
         dr.text((margin_x, top + int(H * 0.095)), subtitle, font=small_font, fill=(200, 205, 215))
@@ -735,13 +746,15 @@ def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Pa
             tw = dr.textlength(label, font=item_font)
             # button area in stored (720-wide) coordinates, on even lines
             x0 = int(x * sx) // 2 * 2
-            x1 = min(W - 2, int((tx + tw + 6) * sx) // 2 * 2)
+            text_end = min(W - 2, int((tx + tw + 6) * sx) // 2 * 2)
+            # clickable across the whole row/column, not just the words
+            x1 = max(text_end, min(W - 2, int((tx + maxw) * sx) // 2 * 2))
             y0b = (y - 2) // 2 * 2
             y1b = min(H - 2, (y + th + 6) // 2 * 2)       # stays clear of the next row
             # highlight = arrow + underline, solid shapes only (DVD buttons allow few colours)
             mx, my = int(x * sx), y + th // 2 + 2
             tri = [(mx, my - marker // 2), (mx, my + marker // 2), (mx + int(marker * sx * 0.8), my)]
-            ul = [(int(tx * sx), y1b - 4), (x1, y1b - 2)]
+            ul = [(int(tx * sx), y1b - 4), (text_end, y1b - 2)]
             dh.polygon(tri, fill=(255, 210, 0, 255))
             dh.rectangle(ul, fill=(255, 210, 0, 255))
             ds.polygon(tri, fill=(255, 255, 255, 255))
@@ -768,9 +781,11 @@ def make_menu_pages(disc_no, n_discs, items_in, props, bg_img, heading, work: Pa
 
         items = []
         y0 = top + int(H * 0.17)
-        items.append(("Play All", (margin_x, y0), "jump title 1 chapter 1;", full_w * 0.36))
+        slot = marker + 8 + 6                             # arrow + gap before the text
+        items.append(("Play All", (margin_x, y0), "jump title 1 chapter 1;", full_w * 0.40 - slot))
         for k, (label, cmd) in enumerate(top_extra):     # Audio / Subtitles on the same row
-            items.append((label, (margin_x + int(full_w * (0.40 + 0.30 * k)), y0), cmd, full_w * 0.28))
+            items.append((label, (margin_x + int(full_w * (0.40 + 0.30 * k)), y0), cmd,
+                          full_w * 0.30 - slot))
         y_grid = y0 + int(line_h * 1.25)
         for i, (label, local) in enumerate(chunk):
             col, row = divmod(i, rows_per_col)
@@ -862,6 +877,13 @@ def author_disc(dest: Path, vob_entries, menus, pages, props, work: Path, info=N
     r = subprocess.run(["dvdauthor", "-x", str(xml)], env=env, capture_output=True, text=True)
     if r.returncode:
         sys.exit("dvdauthor failed:\n" + r.stderr[-3000:])
+
+
+def disc_label(name, disc_no, n_discs):
+    """Volume name burned onto the disc, e.g. SMITH_FAMILY_2024_D1OF2. Players with a
+    resume memory tell discs apart by their contents and name, so each disc gets its own."""
+    base = re.sub(r"[^A-Z0-9]+", "_", name.upper()).strip("_")[:22] or "DVD"
+    return f"{base}_D{disc_no}OF{n_discs}"
 
 
 def make_iso(folder: Path, iso: Path, label: str):
@@ -981,7 +1003,7 @@ def run_video(src: Path, out: Path, capacity: int, parts: int, dry_run: bool,
         pages[0]["preview"].save(out / f"disc{di}_menu_preview.png")
         if want_iso:
             iso = out / f"disc{di}.iso"
-            if make_iso(dest, iso, f"{(heading or 'DVD')[:24]} {di}"):
+            if make_iso(dest, iso, disc_label(heading or src.stem, di, n)):
                 print(f"  made {iso.name}")
             else:
                 print("  (no mkisofs/genisoimage/xorriso found; burn the folder instead)")
@@ -1068,8 +1090,9 @@ def main():
     ap.add_argument("--title", default="", help="video mode: heading shown on the menus")
     ap.add_argument("--chapter-names", default=None,
                     help="video mode: text file with one chapter name per line")
-    ap.add_argument("--menu-bg", default="original",
-                    help="video mode: 'original' (from the disc's menu), 'plain', or an image file")
+    ap.add_argument("--menu-bg", default="plain",
+                    help="video mode: 'plain' (clean, default), 'original' (dimmed still of the "
+                         "disc's own menu), or an image file")
     ap.add_argument("--iso", action="store_true",
                     help="video mode: also make a burnable discN.iso (needs mkisofs/genisoimage/xorriso)")
     ap.add_argument("--menu-min", type=float, default=0, metavar="MINUTES",
