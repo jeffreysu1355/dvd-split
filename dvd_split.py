@@ -384,6 +384,36 @@ def read_chapters(dvd: DvdSource, vts: int):
             })
     if not chapters:
         sys.exit("No chapters found on this disc.")
+    return merge_overlapping(chapters, n_titles)
+
+
+def merge_overlapping(raw, n_titles=1):
+    """Home-video discs often have several titles that play the SAME video: a
+    "Play All" title plus one title per scene, or a duplicate for a different menu.
+    Counting each would add the same bytes up twice. So: take the stretch of video
+    that any title covers, and cut it at every chapter start any title defines.
+    Each piece of video is then counted exactly once, in disc order."""
+    spans = sorted((c["start"], c["end"]) for c in raw if c["end"] > c["start"])
+    covered = []                      # union of everything any title plays
+    for a, b in spans:
+        if covered and a <= covered[-1][1]:
+            covered[-1][1] = max(covered[-1][1], b)
+        else:
+            covered.append([a, b])
+    starts = sorted({c["start"] for c in raw} | {a for a, _ in covered})
+    chapters = []
+    for a, b in covered:
+        cuts = [s for s in starts if a <= s < b] + [b]
+        for s, e in zip(cuts, cuts[1:]):
+            src = next(c for c in raw if c["start"] <= s and e <= c["end"])
+            frac = (e - s) / max(1, src["end"] - src["start"])
+            chapters.append({"num": len(chapters) + 1, "start": s, "end": e,
+                             "duration": src["duration"] * frac, "angle": src["angle"]})
+    raw_total = sum(c["end"] - c["start"] for c in raw)
+    real_total = sum(c["end"] - c["start"] for c in chapters)
+    if raw_total > real_total * 1.01:
+        print(f"Note: the disc has {n_titles} titles that reuse the same video "
+              f"(e.g. a Play All plus one per scene); each part is counted once.")
     return chapters
 
 
